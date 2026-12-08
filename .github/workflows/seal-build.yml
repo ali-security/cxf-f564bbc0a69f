@@ -1,0 +1,118 @@
+name: seal-build
+
+# Upstream Apache CXF 3.0.12 ships no GitHub Actions CI; this workflow
+# reproduces the project's own Maven build (BUILDING.txt: `mvn install`) for the
+# rt/transports/http module on the JDK the release was built with (reference
+# MANIFEST: Build-Jdk 1.8.0_112, bytecode target 1.6), runs that module's full
+# surefire suite, and then the systests that exercise the module's
+# hostname-verification, servlet and service-listing code.
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Optional surefire -Dtest selector; empty runs the full suite"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 48
+    env:
+      MAVEN_OPTS: "-Xmx3g"
+      MVN_FLAGS: "-B -e -Dmaven.javadoc.skip=true -Dmaven.source.skip=true -Dgpg.skip=true -Dcheckstyle.skip=true -Dpmd.skip=true -Dcpd.skip=true -Drat.skip=true -Dinvoker.skip=true"
+      TEST_FILTER: ${{ inputs.test-filter }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 8
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+          cache: maven
+
+      - name: Install Maven 3.3.9
+        run: |
+          curl -fsSL https://archive.apache.org/dist/maven/maven-3/3.3.9/binaries/apache-maven-3.3.9-bin.tar.gz | tar xz -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/apache-maven-3.3.9/bin" >> "$GITHUB_PATH"
+
+      - name: Configure Maven mirror (Maven 3.3.9 defaults to http Central, which returns 501)
+        run: |
+          mkdir -p ~/.m2
+          cat > ~/.m2/settings.xml <<'EOF'
+          <settings>
+            <mirrors>
+              <mirror>
+                <id>central-https</id>
+                <mirrorOf>*</mirrorOf>
+                <url>https://repo.maven.apache.org/maven2</url>
+              </mirror>
+            </mirrors>
+          </settings>
+          EOF
+          java -version
+          mvn -version
+
+      - name: Build reactor dependencies (no tests)
+        run: mvn clean install -pl rt/transports/http,systests/transports,systests/jaxrs,systests/ws-specs -am -DskipTests $MVN_FLAGS
+
+      - name: Build and test rt/transports/http (full module suite)
+        run: |
+          if [ -n "$TEST_FILTER" ]; then
+            mvn install -pl rt/transports/http $MVN_FLAGS -Dtest="$TEST_FILTER" -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false
+          else
+            mvn install -pl rt/transports/http $MVN_FLAGS
+          fi
+
+      # HostnameVerificationDeprecatedTest arrives with a later CVE fix; the
+      # wildcard picks it up once present.
+      - name: systests/transports - https hostname verification tests
+        run: |
+          mvn test -pl systests/transports $MVN_FLAGS -Dtest="${TEST_FILTER:-org.apache.cxf.systest.https.hostname.*Test}" -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false
+
+      # JAXRSServicesListingTest arrives with a later CVE fix; selecting it by
+      # name lets the same recipe run it once the patch set is applied.
+      - name: systests/jaxrs - JAXRSClientServerSpringBookTest, JAXRSServicesListingTest
+        run: |
+          mvn test -pl systests/jaxrs $MVN_FLAGS -Dtest="${TEST_FILTER:-JAXRSClientServerSpringBookTest,JAXRSServicesListingTest}" -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false
+
+      # JAXWSServicesListingTest likewise arrives with a later CVE fix.
+      - name: systests/ws-specs - JAXWSServicesListingTest
+        run: |
+          mvn test -pl systests/ws-specs $MVN_FLAGS -Dtest="${TEST_FILTER:-JAXWSServicesListingTest}" -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false
+
+      - name: Upload jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: cxf-rt-transports-http
+          path: rt/transports/http/target/cxf-rt-transports-http-*.jar
+          if-no-files-found: error
+
+      - name: Test summary (per-suite counts and every skipped test with its reason)
+        if: always()
+        run: |
+          python3 - <<'EOF'
+          import glob, os, xml.etree.ElementTree as ET
+          dirs = ["rt/transports/http", "systests/transports", "systests/jaxrs", "systests/ws-specs"]
+          tot = {"tests": 0, "failures": 0, "errors": 0, "skipped": 0}
+          skipped = []
+          for d in dirs:
+              for f in sorted(glob.glob(os.path.join(d, "target/surefire-reports/TEST-*.xml"))):
+                  r = ET.parse(f).getroot()
+                  c = {k: int(r.get(k, 0) or 0) for k in tot}
+                  for k in tot:
+                      tot[k] += c[k]
+                  print("SUITE %s/%s tests=%d failures=%d errors=%d skipped=%d" % (d, r.get("name"), c["tests"], c["failures"], c["errors"], c["skipped"]))
+                  for tc in r.iter("testcase"):
+                      s = tc.find("skipped")
+                      if s is not None:
+                          skipped.append("%s.%s: %s" % (tc.get("classname"), tc.get("name"), s.get("message") or "no reason given in @Ignore"))
+          passed = tot["tests"] - tot["failures"] - tot["errors"] - tot["skipped"]
+          print("TOTAL tests=%d passed=%d failures=%d errors=%d skipped=%d" % (tot["tests"], passed, tot["failures"], tot["errors"], tot["skipped"]))
+          for s in skipped:
+              print("SKIPPED " + s)
+          if not skipped:
+              print("SKIPPED none")
+          EOF
